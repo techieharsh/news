@@ -48,8 +48,8 @@ BLOGGER_EMAIL = os.environ.get("BLOGGER_EMAIL", "")
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "")
 SENDER_APP_PASSWORD = os.environ.get("SENDER_APP_PASSWORD", "")
 
-# Maximum articles to process per run
-MAX_POSTS_PER_RUN = 2
+# Maximum articles to process per run (1 per active source: News, Tech, Nutrition)
+MAX_POSTS_PER_RUN = 3
 
 
 def load_history():
@@ -101,12 +101,14 @@ def fetch_latest_articles():
         categories = [c.text for c in item.findall("category") if c.text]
 
         if title and link and body:
+            clean_link = link.split("?")[0].strip()
             articles.append({
                 "title": title.strip(),
-                "link": link.strip(),
+                "link": clean_link,
                 "body": body.strip(),
                 "categories": categories,
-                "is_healthline": False
+                "is_healthline": False,
+                "is_wsj": False
             })
 
     return articles
@@ -522,14 +524,18 @@ def run():
     unposted_wsj = [a for a in wsj_articles if a["link"] not in history]
     print(f"[*] New unposted WSJ Technology articles: {len(unposted_wsj)}")
 
-    # 3. Fetch from News RSS Feed
+    # 3. Fetch from News RSS Feed (Tishha News)
     news_articles = fetch_latest_articles()
-    unposted_news = [a for a in news_articles if a["link"] not in history]
-    print(f"[*] New unposted news articles: {len(unposted_news)}")
+    unposted_news = [
+        a for a in news_articles 
+        if a["link"] not in history and a["link"].split("?")[0] not in history
+    ]
+    print(f"[*] New unposted Tishha News articles: {len(unposted_news)}")
 
     # Fair round-robin selection across sources up to MAX_POSTS_PER_RUN
+    # (Tishha News first to prevent starvation, then WSJ Technology, then Healthline)
     candidates = []
-    sources = [unposted_wsj, unposted_nutrition, unposted_news]
+    sources = [unposted_news, unposted_wsj, unposted_nutrition]
     idx = 0
     while len(candidates) < MAX_POSTS_PER_RUN:
         added_any = False
