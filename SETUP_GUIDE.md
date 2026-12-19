@@ -1,6 +1,6 @@
 # 🤖 Dainik Saar 100% Free & Fully Automated News Publisher
 
-This automated system fetches articles across multiple top-tier sources—**Wall Street Journal Technology** (`https://www.wsj.com/tech?mod=nav_top_section`), **Healthline Nutrition**, and **Tishha News**—uses **Google Gemini AI** (Free Tier) to synthesize original, in-depth reports, SEO headlines, topic tags, and modern styled layouts (0% plagiarism & zero copyright issues), and automatically publishes them to **Dainik Saar** (`https://dainiksaar.blogspot.com/`).
+This automated system fetches articles across multiple top-tier sources—**Wall Street Journal Technology** (`https://www.wsj.com/tech?mod=nav_top_section`), **Jagran Josh General Knowledge** (`https://www.jagranjosh.com/general-knowledge`), **Healthline Nutrition**, and **Tishha News**—uses **Google Gemini AI** (Free Tier) to synthesize original, in-depth reports, SEO headlines, topic tags, and modern styled layouts (0% plagiarism & zero copyright issues), and automatically publishes them to **Dainik Saar** (`https://dainiksaar.blogspot.com/`).
 
 ---
 

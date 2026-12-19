@@ -36,6 +36,7 @@ RSS_FEED_URL = "https://tishhanews.com/feed/"
 HEALTHLINE_NUTRITION_URL = "https://www.healthline.com/nutrition"
 WSJ_TECH_URL = "https://www.wsj.com/tech?mod=nav_top_section"
 WSJ_TECH_FEED_URL = "https://feeds.content.dowjones.io/public/rss/RSSWSJD"
+JAGRANJOSH_GK_URL = "https://www.jagranjosh.com/general-knowledge"
 HISTORY_FILE = "posted_history.json"
 
 # Google Gemini API Key (Get free from: https://aistudio.google.com/)
@@ -48,8 +49,8 @@ BLOGGER_EMAIL = os.environ.get("BLOGGER_EMAIL", "")
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "")
 SENDER_APP_PASSWORD = os.environ.get("SENDER_APP_PASSWORD", "")
 
-# Maximum articles to process per run (1 per active source: News, Tech, Nutrition)
-MAX_POSTS_PER_RUN = 3
+# Maximum articles to process per run (1 per active source: News, Tech, Nutrition, General Knowledge)
+MAX_POSTS_PER_RUN = 4
 
 
 def load_history():
@@ -249,10 +250,90 @@ def fetch_wsj_technology_articles(history, max_articles=3):
     return articles
 
 
+def fetch_jagranjosh_gk_articles(history, max_articles=3):
+    """
+    Scrapes the latest General Knowledge & current affairs articles from Jagran Josh.
+    Filters out live-blogs, index/category hubs, and previously processed articles.
+    """
+    print(f"[*] Fetching Jagran Josh GK articles from: {JAGRANJOSH_GK_URL}")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    }
+    try:
+        req = urllib.request.Request(JAGRANJOSH_GK_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as response:
+            html = response.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        print(f"[!] Error fetching Jagran Josh GK hub: {e}")
+        return []
+
+    soup = BeautifulSoup(html, "html.parser")
+    links = soup.find_all("a", href=True)
+
+    seen = set()
+    ignored_patterns = ["/author/", "/category/", "/tag/", "-lb-"]
+    candidate_urls = []
+
+    for a in links:
+        href = a["href"].strip().split("?")[0].split("#")[0].strip()
+        if "/general-knowledge/" not in href:
+            continue
+        if not href.startswith("http"):
+            href = "https://www.jagranjosh.com" + href
+        if href in history or href in seen:
+            continue
+        if any(ign in href for ign in ignored_patterns):
+            continue
+        if re.search(r"-\d+-\d+$", href):
+            seen.add(href)
+            candidate_urls.append(href)
+
+    print(f"[*] Discovered {len(candidate_urls)} unposted Jagran Josh GK article URLs.")
+
+    articles = []
+    for art_url in candidate_urls:
+        if len(articles) >= max_articles:
+            break
+        try:
+            print(f"[*] Scraping Jagran Josh GK article: {art_url}")
+            art_req = urllib.request.Request(art_url, headers=headers)
+            with urllib.request.urlopen(art_req, timeout=20) as a_res:
+                a_html = a_res.read().decode("utf-8", errors="ignore")
+
+            a_soup = BeautifulSoup(a_html, "html.parser")
+            h1 = a_soup.find("h1")
+            title = h1.get_text(strip=True) if h1 else ""
+
+            article_elem = a_soup.find("article") or a_soup.find("div", class_=re.compile(r"article|story|content|detail", re.I))
+            if article_elem:
+                paras = [p.get_text(strip=True) for p in article_elem.find_all("p") if len(p.get_text(strip=True)) > 25]
+                body_text = "\n\n".join(paras)
+            else:
+                body_text = ""
+
+            if title and len(body_text.split()) >= 150:
+                articles.append({
+                    "title": title,
+                    "link": art_url,
+                    "body": body_text,
+                    "categories": ["General Knowledge", "Education"],
+                    "is_healthline": False,
+                    "is_wsj": False,
+                    "is_jagranjosh": True
+                })
+                print(f"[+] Extracted: '{title}' ({len(body_text.split())} words)")
+            else:
+                print(f"[-] Skipped non-article/short page: {art_url}")
+        except Exception as e:
+            print(f"[!] Error extracting {art_url}: {e}")
+
+    return articles
+
+
 def rewrite_with_gemini(article):
     """
     Calls Google Gemini API (Free) to rewrite the article into a 100% unique,
-    high-ranking SEO news, tech, or nutrition report with new title, subheadings, bullet points, and FAQs.
+    high-ranking SEO news, tech, GK, or nutrition report with new title, subheadings, bullet points, and FAQs.
     Guarantees 0% plagiarism and zero copyright infringement.
     """
     if not GEMINI_API_KEY:
@@ -263,6 +344,7 @@ def rewrite_with_gemini(article):
 
     is_nutrition = "Nutrition" in article.get("categories", []) or article.get("is_healthline", False)
     is_tech = "Technology" in article.get("categories", []) or article.get("is_wsj", False)
+    is_gk = "General Knowledge" in article.get("categories", []) or article.get("is_jagranjosh", False)
 
     if is_nutrition:
         directive = f"""
@@ -277,6 +359,13 @@ You are a senior Silicon Valley technology analyst, enterprise software research
 Your task is to transform the following Wall Street Journal technology report into an in-depth, 100% original, comprehensive, and authoritative technology analysis and report (minimum 750 to 1,000 words).
 Ensure high Information Gain (E-E-A-T): Do NOT copy sentences from the source. Synthesize the technological breakthroughs, business implications, chip architecture/AI developments, market dynamics, and competitive landscape in your own engaging, trustworthy, analytical voice.
 CRITICAL: Include 'Technology' in the labels list so it appears in the blog's dedicated Technology section.
+"""
+    elif is_gk:
+        directive = f"""
+You are a senior general knowledge educator, current affairs analyst, and competitive exam editor for 'Dainik Saar'.
+Your task is to transform the following general knowledge and current affairs material into an in-depth, 100% original, comprehensive, and authoritative explainer (minimum 750 to 1,000 words).
+Ensure high Information Gain (E-E-A-T): Do NOT copy sentences from the source. Synthesize the key facts, historical and policy background, significance for India and global affairs, exam-relevant takeaways, and clear explanations in your own engaging, accurate voice.
+CRITICAL: Include 'General Knowledge' and 'Education' in the labels list so it appears in the blog's Education and General Knowledge sections.
 """
     else:
         directive = f"""
@@ -322,7 +411,12 @@ You must return ONLY a valid JSON object with the following keys (no markdown co
 }}
 """
 
-    models_to_try = ["gemini-flash-lite-latest", "gemini-flash-latest"]
+    models_to_try = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest"
+    ]
     last_err = None
 
     for model_name in models_to_try:
@@ -334,7 +428,7 @@ You must return ONLY a valid JSON object with the following keys (no markdown co
                 "responseMimeType": "application/json"
             }
         }
-        for attempt in range(2):
+        for attempt in range(1, 4):
             try:
                 req = urllib.request.Request(
                     url,
@@ -357,19 +451,31 @@ You must return ONLY a valid JSON object with the following keys (no markdown co
 
                 data = json.loads(raw_text)
 
-                # Ensure Nutrition / Technology label is present
+                # Ensure Nutrition / Technology / General Knowledge label is present
                 labels = data.get("labels", [])
                 if is_nutrition and "Nutrition" not in labels:
                     labels.insert(0, "Nutrition")
                 if is_tech and "Technology" not in labels:
                     labels.insert(0, "Technology")
+                if is_gk:
+                    if "Education" not in labels:
+                        labels.insert(0, "Education")
+                    if "General Knowledge" not in labels:
+                        labels.insert(0, "General Knowledge")
                 data["labels"] = labels
 
                 return data
             except Exception as e:
                 last_err = e
-                import time
-                time.sleep(2)
+                err_str = str(e)
+                if "503" in err_str or "429" in err_str:
+                    wait_time = attempt * 4
+                    print(f"[*] Gemini {model_name} busy ({e}). Retrying in {wait_time}s (attempt {attempt}/3)...")
+                    import time
+                    time.sleep(wait_time)
+                else:
+                    import time
+                    time.sleep(2)
 
     if last_err is not None:
         raise last_err
@@ -408,8 +514,11 @@ def get_curated_news_image(topic_text):
     """
     text = (topic_text or "").lower()
 
+    def matches(keywords):
+        return any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in keywords)
+
     # 1. Nutrition & Diet (100% Copyright-Free Curated Unsplash Photos)
-    if any(k in text for k in ["nutrition", "diet", "food", "vitamin", "fruit", "vegetable", "calorie", "healthy eating", "nutrient", "meal", "recipe", "protein", "supplement", "weight", "eating"]):
+    if matches(["nutrition", "diet", "food", "vitamin", "fruit", "vegetable", "calorie", "healthy eating", "nutrient", "meal", "recipe", "protein", "supplement", "weight", "eating"]):
         nutrition_photos = [
             "https://images.unsplash.com/photo-1498837167922-ddd27525d352?w=1200&h=675&fit=crop&q=80",
             "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=1200&h=675&fit=crop&q=80",
@@ -420,11 +529,11 @@ def get_curated_news_image(topic_text):
         return random.choice(nutrition_photos)
 
     # 2. General Health & Hospitals
-    elif any(k in text for k in ["hospital", "doctor", "health", "med", "clinic", "vaccine", "disease", "virus", "patient"]):
+    elif matches(["hospital", "doctor", "health", "medical", "clinic", "vaccine", "disease", "virus", "patient"]):
         return "https://images.unsplash.com/photo-1519494026892-80bbd2d6fd0d?w=1200&h=675&fit=crop&q=80"
 
     # 3. Technology, AI & Semiconductors
-    elif any(k in text for k in ["tech", "ai", "digital", "cyber", "software", "phone", "mobile", "gcc", "data", "nvidia", "hardware", "chip", "semiconductor", "cloud", "computing", "silicon", "openai", "intel", "apple", "google", "microsoft", "robotics"]):
+    elif matches(["technology", "tech", "ai", "digital", "cyber", "software", "phone", "mobile", "gcc", "data", "nvidia", "hardware", "chip", "semiconductor", "cloud", "computing", "silicon", "openai", "intel", "apple", "google", "microsoft", "robotics"]):
         tech_photos = [
             "https://images.unsplash.com/photo-1518770660439-4636190af475?w=1200&h=675&fit=crop&q=80",
             "https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=1200&h=675&fit=crop&q=80",
@@ -434,24 +543,34 @@ def get_curated_news_image(topic_text):
         ]
         return random.choice(tech_photos)
 
-    # 4. Government Schemes & Law
-    elif any(k in text for k in ["court", "order", "nadda", "government", "minister", "scheme", "yojana", "policy", "india", "state", "centre", "law"]):
+    # 4. General Knowledge & Education (100% Copyright-Free Curated Unsplash Photos)
+    elif matches(["general knowledge", "education", "exam", "upsc", "ssc", "history", "geography", "gk", "quiz", "study", "current affairs", "treaty", "parliament", "student", "university", "college", "constitution"]):
+        gk_photos = [
+            "https://images.unsplash.com/photo-1456513080510-7bf3a84b82f8?w=1200&h=675&fit=crop&q=80",
+            "https://images.unsplash.com/photo-1503676260728-1c00da094a0b?w=1200&h=675&fit=crop&q=80",
+            "https://images.unsplash.com/photo-1434030216411-0b793f4b4173?w=1200&h=675&fit=crop&q=80",
+            "https://images.unsplash.com/photo-1524995997946-a1c2e315a42f?w=1200&h=675&fit=crop&q=80"
+        ]
+        return random.choice(gk_photos)
+
+    # 5. Government Schemes & Law
+    elif matches(["court", "order", "nadda", "government", "minister", "scheme", "yojana", "policy", "india", "state", "centre", "law"]):
         return "https://images.unsplash.com/photo-1541872703-74c5e44368f9?w=1200&h=675&fit=crop&q=80"
 
-    # 5. Finance & Economy
-    elif any(k in text for k in ["job", "market", "business", "crore", "economy", "bank", "finance", "money"]):
+    # 6. Finance & Economy
+    elif matches(["job", "jobs", "market", "business", "crore", "economy", "bank", "finance", "money"]):
         return "https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=1200&h=675&fit=crop&q=80"
 
     else:
         return "https://images.unsplash.com/photo-1504711434969-e33886168f5c?w=1200&h=675&fit=crop&q=80"
 
 
-def publish_to_blogger(new_title, html_content, labels, source_url="", image_prompt="", is_healthline=False, is_wsj=False):
+def publish_to_blogger(new_title, html_content, labels, source_url="", image_prompt="", is_healthline=False, is_wsj=False, is_jagranjosh=False):
     """
     Publishes the post to Blogger using Blogger's official Post-by-Email feature.
-    - Sourcing: 100% copyright-free Unsplash photography for Healthline and WSJ (never copies proprietary images).
+    - Sourcing: 100% copyright-free Unsplash photography for Healthline, WSJ, and Jagran Josh (never copies proprietary images).
     - Embeds the image at the top in full-width responsive format.
-    - Assigns tags and Nutrition/Technology labels cleanly.
+    - Assigns tags and Nutrition/Technology/General Knowledge labels cleanly.
     """
     if not (BLOGGER_EMAIL and SENDER_EMAIL and SENDER_APP_PASSWORD):
         raise ValueError("Email credentials not set. Need BLOGGER_EMAIL, SENDER_EMAIL, and SENDER_APP_PASSWORD.")
@@ -463,9 +582,9 @@ def publish_to_blogger(new_title, html_content, labels, source_url="", image_pro
 
     # 1. Source professional, 100% royalty-free image
     image_url = ""
-    # For Healthline and WSJ, NEVER use source image because proprietary images are copyrighted!
+    # For Healthline, WSJ, and Jagran Josh, NEVER use source image because proprietary images are copyrighted!
     # Always use Unsplash HD editorial photography for 100% copyright safety!
-    if source_url and not is_healthline and not is_wsj:
+    if source_url and not is_healthline and not is_wsj and not is_jagranjosh:
         print("[*] Sourcing editorial news photo from source article...")
         image_url = extract_source_image(source_url)
         if image_url:
@@ -509,7 +628,7 @@ def publish_to_blogger(new_title, html_content, labels, source_url="", image_pro
 
 def run():
     print("=" * 60)
-    print(f"Starting News, Tech & Nutrition Auto-Sync: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"Starting News, Tech, GK & Nutrition Auto-Sync: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 60)
 
     history = load_history()
@@ -524,7 +643,12 @@ def run():
     unposted_wsj = [a for a in wsj_articles if a["link"] not in history]
     print(f"[*] New unposted WSJ Technology articles: {len(unposted_wsj)}")
 
-    # 3. Fetch from News RSS Feed (Tishha News)
+    # 3. Fetch from Jagran Josh General Knowledge
+    gk_articles = fetch_jagranjosh_gk_articles(history, max_articles=MAX_POSTS_PER_RUN)
+    unposted_gk = [a for a in gk_articles if a["link"] not in history]
+    print(f"[*] New unposted Jagran Josh GK articles: {len(unposted_gk)}")
+
+    # 4. Fetch from News RSS Feed (Tishha News)
     news_articles = fetch_latest_articles()
     unposted_news = [
         a for a in news_articles 
@@ -533,9 +657,9 @@ def run():
     print(f"[*] New unposted Tishha News articles: {len(unposted_news)}")
 
     # Fair round-robin selection across sources up to MAX_POSTS_PER_RUN
-    # (Tishha News first to prevent starvation, then WSJ Technology, then Healthline)
+    # (Tishha News first to prevent starvation, then WSJ Technology, Healthline, Jagran Josh GK)
     candidates = []
-    sources = [unposted_news, unposted_wsj, unposted_nutrition]
+    sources = [unposted_news, unposted_wsj, unposted_nutrition, unposted_gk]
     idx = 0
     while len(candidates) < MAX_POSTS_PER_RUN:
         added_any = False
@@ -550,7 +674,7 @@ def run():
         idx += 1
 
     if not candidates:
-        print("[✓] All articles from news, tech, and nutrition sources are up to date. Nothing to post.")
+        print("[✓] All articles from news, tech, GK, and nutrition sources are up to date. Nothing to post.")
         return
 
     processed = 0
@@ -559,6 +683,8 @@ def run():
             source_name = "Healthline Nutrition"
         elif article.get("is_wsj"):
             source_name = "Wall Street Journal (Technology)"
+        elif article.get("is_jagranjosh"):
+            source_name = "Jagran Josh (General Knowledge)"
         else:
             source_name = "Tishha News"
 
@@ -578,7 +704,8 @@ def run():
                 source_url=article.get("link", ""),
                 image_prompt=rewritten.get("image_prompt", ""),
                 is_healthline=article.get("is_healthline", False),
-                is_wsj=article.get("is_wsj", False)
+                is_wsj=article.get("is_wsj", False),
+                is_jagranjosh=article.get("is_jagranjosh", False)
             )
 
             # 3. Mark as posted
