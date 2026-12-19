@@ -1,9 +1,11 @@
 import os
 import sys
 import re
+import html as html_lib
 import json
 import random
 import smtplib
+import time
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -37,6 +39,7 @@ HEALTHLINE_NUTRITION_URL = "https://www.healthline.com/nutrition"
 WSJ_TECH_URL = "https://www.wsj.com/tech?mod=nav_top_section"
 WSJ_TECH_FEED_URL = "https://feeds.content.dowjones.io/public/rss/RSSWSJD"
 JAGRANJOSH_GK_URL = "https://www.jagranjosh.com/general-knowledge"
+BLOGGER_FEED_URL = "https://dainiksaar.blogspot.com/feeds/posts/default?alt=json&max-results=15"
 HISTORY_FILE = "posted_history.json"
 
 # Google Gemini API Key (Get free from: https://aistudio.google.com/)
@@ -51,6 +54,9 @@ SENDER_APP_PASSWORD = os.environ.get("SENDER_APP_PASSWORD", "")
 
 # Maximum articles to process per run (1 per active source: News, Tech, Nutrition, General Knowledge)
 MAX_POSTS_PER_RUN = 4
+
+# Pacing delay between consecutive emails to Blogger to avoid anti-spam/rate throttling
+SMTP_DELAY_SECONDS = 45
 
 
 def load_history():
@@ -406,6 +412,7 @@ You must return ONLY a valid JSON object with the following keys (no markdown co
     "new_title": "Compelling, high-CTR, SEO-optimized title",
     "meta_description": "A unique, compelling 140-160 character meta description summarizing the key hook",
     "image_prompt": "A 5-8 word descriptive prompt for a photorealistic editorial photo",
+    "image_search_query": "2-4 word real entity/subject name for Wikimedia Commons photo search (e.g. 'Rohit Sharma' or 'Supreme Court of India'), or empty string if abstract",
     "labels": ["Nutrition", "Health & Wellness", "Diet"],
     "html_content": "HTML string containing the complete, in-depth report formatted with the styles above"
 }}
@@ -464,6 +471,7 @@ You must return ONLY a valid JSON object with the following keys (no markdown co
                         labels.insert(0, "General Knowledge")
                 data["labels"] = labels
 
+                print(f"[+] Synthesized successfully with {model_name}.")
                 return data
             except Exception as e:
                 last_err = e
@@ -471,10 +479,12 @@ You must return ONLY a valid JSON object with the following keys (no markdown co
                 if "503" in err_str or "429" in err_str:
                     wait_time = attempt * 4
                     print(f"[*] Gemini {model_name} busy ({e}). Retrying in {wait_time}s (attempt {attempt}/3)...")
-                    import time
                     time.sleep(wait_time)
+                elif "404" in err_str or "400" in err_str or "403" in err_str:
+                    print(f"[!] Gemini {model_name} failed ({e}). Switching to next fallback model...")
+                    break
                 else:
-                    import time
+                    print(f"[!] Gemini {model_name} error ({e}). Retrying in 2s (attempt {attempt}/3)...")
                     time.sleep(2)
 
     if last_err is not None:
@@ -507,6 +517,110 @@ def extract_source_image(article_url):
     return ""
 
 
+def fetch_wikimedia_commons_image(query):
+    """
+    Searches Wikimedia Commons API (100% free, no API key) for a real Creative Commons /
+    Public Domain / GODL-India photo matching the article's main subject (e.g. Rohit Sharma,
+    Supreme Court of India, Vandalur Zoo). Skips NoDerivatives (ND), logos, diagrams, and tiny images.
+    Returns dict {url, credit, license, source_page} or None.
+    """
+    query = re.sub(r"\s+", " ", (query or "")).strip()
+    if len(query) < 3:
+        return None
+
+    ignored_title_words = [
+        "logo", "icon", "flag", "map", "diagram", "signature", "stamp",
+        "poster", "banner", "screenshot", "coat of arms", "emblem", "seal",
+        "chart", "graph", "certificate", "newspaper", "document", "book cover"
+    ]
+    allowed_mime = {"image/jpeg", "image/png", "image/webp"}
+    allowed_licenses = ("cc0", "cc by", "cc-by", "public domain", "pd-", "godl-india", "attribution")
+    query_terms = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2]
+
+    try:
+        params = urllib.parse.urlencode({
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": f"{query} filetype:bitmap",
+            "gsrnamespace": "6",
+            "gsrlimit": "10",
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime|extmetadata",
+            "iiurlwidth": "1200"
+        })
+        url = f"https://commons.wikimedia.org/w/api.php?{params}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "DainikSaarBot/1.0 (https://dainiksaar.blogspot.com)"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as res:
+            data = json.loads(res.read().decode("utf-8"))
+
+        pages = list(data.get("query", {}).get("pages", {}).values())
+        candidates = []
+
+        for page in pages:
+            title = (page.get("title") or "").strip()
+            title_lower = title.lower()
+            if any(bad in title_lower for bad in ignored_title_words):
+                continue
+
+            ii_list = page.get("imageinfo") or []
+            if not ii_list:
+                continue
+            ii = ii_list[0]
+            mime = (ii.get("mime") or "").lower()
+            width = int(ii.get("width") or 0)
+            height = int(ii.get("height") or 0)
+            if mime not in allowed_mime or width < 500 or height < 350:
+                continue
+
+            ratio = width / float(height)
+            if ratio < 0.7 or ratio > 2.4:
+                continue
+
+            extmeta = ii.get("extmetadata") or {}
+            license_name = re.sub(r"<[^>]+>", "", (extmeta.get("LicenseShortName", {}).get("value") or "")).strip()
+            lic_lower = license_name.lower()
+            if not license_name or "nd" in lic_lower or "fair use" in lic_lower or "non-free" in lic_lower:
+                continue
+            if not any(ok in lic_lower for ok in allowed_licenses):
+                continue
+
+            img_url = (ii.get("thumburl") or ii.get("url") or "").strip()
+            if not img_url.startswith("http"):
+                continue
+
+            artist_raw = extmeta.get("Artist", {}).get("value") or "Wikimedia Commons Contributor"
+            credit = re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", "", artist_raw))).strip()[:80]
+            if not credit:
+                credit = "Wikimedia Commons Contributor"
+
+            source_page = f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+
+            # Score: prioritize query term matches, landscape orientation, and higher resolution
+            term_hits = sum(1 for t in query_terms if t in title_lower)
+            is_landscape = 1 if width >= height else 0
+            score = (term_hits * 10) + (is_landscape * 6) + (2 if width >= 900 else 0) + min(width / 1000.0, 2.0)
+
+            candidates.append((score, {
+                "url": img_url,
+                "credit": credit,
+                "license": license_name,
+                "source_page": source_page,
+                "title": title
+            }))
+
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+    except Exception as e:
+        print(f"[!] Note: Wikimedia Commons lookup failed for '{query}': {e}")
+
+    return None
+
+
 def get_curated_news_image(topic_text):
     """
     Returns a crisp, 1200x675 HD royalty-free editorial photograph from Unsplash
@@ -517,8 +631,17 @@ def get_curated_news_image(topic_text):
     def matches(keywords):
         return any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in keywords)
 
-    # 1. Nutrition & Diet (100% Copyright-Free Curated Unsplash Photos)
-    if matches(["nutrition", "diet", "food", "vitamin", "fruit", "vegetable", "calorie", "healthy eating", "nutrient", "meal", "recipe", "protein", "supplement", "weight", "eating"]):
+    # 1. Sports & Cricket (verified Unsplash royalty-free photography)
+    if matches(["cricket", "ipl", "odi", "t20", "test match", "stadium", "sports", "football", "squash", "hockey", "tennis", "badminton", "olympics", "world cup", "rohit sharma", "kohli", "bcci", "icc", "medal", "championship", "tournament", "athlete"]):
+        sports_photos = [
+            "https://images.unsplash.com/photo-1531415074968-036ba1b575da?w=1200&h=675&fit=crop&q=80",
+            "https://images.unsplash.com/photo-1540747913346-19e32dc3e97e?w=1200&h=675&fit=crop&q=80",
+            "https://images.unsplash.com/photo-1624526267942-ab0ff8a3e972?w=1200&h=675&fit=crop&q=80"
+        ]
+        return random.choice(sports_photos)
+
+    # 2. Nutrition & Diet (100% Copyright-Free Curated Unsplash Photos)
+    elif matches(["nutrition", "diet", "food", "vitamin", "fruit", "vegetable", "calorie", "healthy eating", "nutrient", "meal", "recipe", "protein", "supplement", "weight", "eating"]):
         nutrition_photos = [
             "https://images.unsplash.com/photo-1498837167922-ddd27525d352?w=1200&h=675&fit=crop&q=80",
             "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=1200&h=675&fit=crop&q=80",
@@ -528,11 +651,11 @@ def get_curated_news_image(topic_text):
         ]
         return random.choice(nutrition_photos)
 
-    # 2. General Health & Hospitals
+    # 3. General Health & Hospitals
     elif matches(["hospital", "doctor", "health", "medical", "clinic", "vaccine", "disease", "virus", "patient"]):
         return "https://images.unsplash.com/photo-1519494026892-80bbd2d6fd0d?w=1200&h=675&fit=crop&q=80"
 
-    # 3. Technology, AI & Semiconductors
+    # 4. Technology, AI & Semiconductors
     elif matches(["technology", "tech", "ai", "digital", "cyber", "software", "phone", "mobile", "gcc", "data", "nvidia", "hardware", "chip", "semiconductor", "cloud", "computing", "silicon", "openai", "intel", "apple", "google", "microsoft", "robotics"]):
         tech_photos = [
             "https://images.unsplash.com/photo-1518770660439-4636190af475?w=1200&h=675&fit=crop&q=80",
@@ -543,8 +666,16 @@ def get_curated_news_image(topic_text):
         ]
         return random.choice(tech_photos)
 
-    # 4. General Knowledge & Education (100% Copyright-Free Curated Unsplash Photos)
-    elif matches(["general knowledge", "education", "exam", "upsc", "ssc", "history", "geography", "gk", "quiz", "study", "current affairs", "treaty", "parliament", "student", "university", "college", "constitution"]):
+    # 5. Government Schemes & Law
+    elif matches(["court", "order", "nadda", "government", "minister", "scheme", "yojana", "policy", "state", "centre", "law", "parliament", "election", "treaty", "constitution"]):
+        return "https://images.unsplash.com/photo-1541872703-74c5e44368f9?w=1200&h=675&fit=crop&q=80"
+
+    # 6. Finance & Economy
+    elif matches(["job", "jobs", "market", "business", "crore", "economy", "bank", "finance", "money", "trade", "export"]):
+        return "https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=1200&h=675&fit=crop&q=80"
+
+    # 7. General Knowledge & Education fallback (placed after specific topics)
+    elif matches(["general knowledge", "education", "exam", "upsc", "ssc", "history", "geography", "gk", "quiz", "study", "current affairs", "student", "university", "college"]):
         gk_photos = [
             "https://images.unsplash.com/photo-1456513080510-7bf3a84b82f8?w=1200&h=675&fit=crop&q=80",
             "https://images.unsplash.com/photo-1503676260728-1c00da094a0b?w=1200&h=675&fit=crop&q=80",
@@ -553,24 +684,19 @@ def get_curated_news_image(topic_text):
         ]
         return random.choice(gk_photos)
 
-    # 5. Government Schemes & Law
-    elif matches(["court", "order", "nadda", "government", "minister", "scheme", "yojana", "policy", "india", "state", "centre", "law"]):
-        return "https://images.unsplash.com/photo-1541872703-74c5e44368f9?w=1200&h=675&fit=crop&q=80"
-
-    # 6. Finance & Economy
-    elif matches(["job", "jobs", "market", "business", "crore", "economy", "bank", "finance", "money"]):
-        return "https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=1200&h=675&fit=crop&q=80"
-
     else:
         return "https://images.unsplash.com/photo-1504711434969-e33886168f5c?w=1200&h=675&fit=crop&q=80"
 
 
-def publish_to_blogger(new_title, html_content, labels, source_url="", image_prompt="", is_healthline=False, is_wsj=False, is_jagranjosh=False):
+def publish_to_blogger(new_title, html_content, labels, source_url="", image_prompt="", image_search_query="", is_healthline=False, is_wsj=False, is_jagranjosh=False):
     """
     Publishes the post to Blogger using Blogger's official Post-by-Email feature.
-    - Sourcing: 100% copyright-free Unsplash photography for Healthline, WSJ, and Jagran Josh (never copies proprietary images).
-    - Embeds the image at the top in full-width responsive format.
-    - Assigns tags and Nutrition/Technology/General Knowledge labels cleanly.
+    - Sourcing:
+      * Tishha News: source article og:image (with Unsplash fallback).
+      * Jagran Josh / WSJ: Wikimedia Commons real CC/public-domain subject photo (with attribution),
+        falling back to topic-matched royalty-free Unsplash photography.
+      * Healthline: curated royalty-free Unsplash food/wellness photography.
+    - Adds a clean Dainik Saar caption/attribution bar beneath the hero image.
     """
     if not (BLOGGER_EMAIL and SENDER_EMAIL and SENDER_APP_PASSWORD):
         raise ValueError("Email credentials not set. Need BLOGGER_EMAIL, SENDER_EMAIL, and SENDER_APP_PASSWORD.")
@@ -580,29 +706,52 @@ def publish_to_blogger(new_title, html_content, labels, source_url="", image_pro
     msg["From"] = SENDER_EMAIL
     msg["To"] = BLOGGER_EMAIL
 
-    # 1. Source professional, 100% royalty-free image
+    # 1. Source professional, relevant, license-safe image
     image_url = ""
-    # For Healthline, WSJ, and Jagran Josh, NEVER use source image because proprietary images are copyrighted!
-    # Always use Unsplash HD editorial photography for 100% copyright safety!
+    wikimedia_info = None
+
     if source_url and not is_healthline and not is_wsj and not is_jagranjosh:
         print("[*] Sourcing editorial news photo from source article...")
         image_url = extract_source_image(source_url)
         if image_url:
             print(f"[+] Authentic news image found: {image_url}")
 
+    # For Jagran Josh & WSJ, search Wikimedia Commons for a real CC/Public-Domain photo of the subject
+    if not image_url and (is_jagranjosh or is_wsj) and image_search_query:
+        print(f"[*] Searching Wikimedia Commons (free CC/Public Domain) for: '{image_search_query}'...")
+        wikimedia_info = fetch_wikimedia_commons_image(image_search_query)
+        if wikimedia_info:
+            image_url = wikimedia_info["url"]
+            print(f"[+] Wikimedia photo found: {wikimedia_info['title']} ({wikimedia_info['license']}) by {wikimedia_info['credit']}")
+
     if not image_url:
         print("[*] Using high-resolution curated royalty-free Unsplash photography (100% Copyright-Free)...")
         image_url = get_curated_news_image(new_title + " " + image_prompt + " " + " ".join(labels))
         print(f"[+] Royalty-free photo selected: {image_url}")
 
-    # 2. Embed the image at the VERY TOP of the article
+    # 2. Embed the image at the VERY TOP with Dainik Saar badge & license-safe attribution bar
     image_header_html = ""
     if image_url:
-        image_header_html = f"""<div class="separator post-hero-banner" style="clear: both; text-align: center; margin: 0 auto 25px auto;">
-<a href="{image_url}" style="margin-left: 1em; margin-right: 1em;">
-<img alt="{new_title}" border="0" data-original-height="675" data-original-width="1200" src="{image_url}" style="width: 100%; max-width: 100%; height: auto; border-radius: 12px; object-fit: cover; display: block; margin: 0 auto; box-shadow: 0 6px 24px rgba(0,0,0,0.08);" />
+        safe_title = html_lib.escape(new_title or "", quote=True)
+        if wikimedia_info:
+            safe_credit = html_lib.escape(wikimedia_info["credit"])
+            safe_license = html_lib.escape(wikimedia_info["license"])
+            safe_page = html_lib.escape(wikimedia_info["source_page"], quote=True)
+            caption_text = f'Photo: {safe_credit} (<a href="{safe_page}" target="_blank" rel="noopener noreferrer" style="color:#475569;text-decoration:underline;">{safe_license} / Wikimedia Commons</a>)'
+        elif is_healthline or is_wsj or is_jagranjosh:
+            caption_text = "Representative Editorial Photo • Unsplash"
+        else:
+            caption_text = "Editorial News Photo"
+
+        image_header_html = f"""<figure class="separator post-hero-banner" style="clear: both; text-align: center; margin: 0 auto 25px auto;">
+<a href="{image_url}" style="display: block;">
+<img alt="{safe_title}" border="0" data-original-height="675" data-original-width="1200" src="{image_url}" style="width: 100%; max-width: 100%; height: auto; border-radius: 12px 12px 0 0; object-fit: cover; display: block; margin: 0 auto; box-shadow: 0 6px 24px rgba(0,0,0,0.08);" />
 </a>
-</div>\n\n"""
+<figcaption style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;background:#f8fafc;border:1px solid #e2e8f0;border-top:none;border-radius:0 0 12px 12px;padding:8px 14px;font-size:12px;color:#64748b;text-align:left;">
+<span style="display:inline-block;background:#0f172a;color:#ffffff;font-weight:700;font-size:11px;letter-spacing:0.4px;padding:2px 8px;border-radius:4px;">DAINIK SAAR</span>
+<span>{caption_text}</span>
+</figcaption>
+</figure>\n\n"""
 
     # 3. Modern interactive pill tags
     labels_html = ""
@@ -624,6 +773,40 @@ def publish_to_blogger(new_title, html_content, labels, source_url="", image_pro
         server.sendmail(SENDER_EMAIL, BLOGGER_EMAIL, msg.as_string())
 
     print(f"[+] Successfully published to Blogger: '{new_title}' with labels {labels}")
+
+
+def verify_post_published(expected_title, timeout_seconds=60, poll_interval=15):
+    """
+    Polls Blogger's public JSON feed to confirm a post sent via SMTP is actually live.
+    Returns (is_live, elapsed_seconds).
+    """
+    target = re.sub(r"\s+", " ", (expected_title or "")).strip().lower()
+    if not target:
+        return False, 0.0
+
+    start = time.time()
+    deadline = start + timeout_seconds
+
+    while True:
+        time.sleep(poll_interval)
+        try:
+            req = urllib.request.Request(
+                BLOGGER_FEED_URL,
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as res:
+                feed_data = json.loads(res.read().decode("utf-8"))
+            entries = feed_data.get("feed", {}).get("entry", [])
+            for entry in entries:
+                live_title = re.sub(r"\s+", " ", entry.get("title", {}).get("$t", "")).strip().lower()
+                if live_title == target:
+                    return True, time.time() - start
+        except Exception as e:
+            print(f"[!] Warning: Could not verify Blogger feed ({e}).")
+
+        if time.time() >= deadline:
+            return False, time.time() - start
+        print(f"[*] Post not visible in live feed yet; rechecking in {poll_interval}s...")
 
 
 def run():
@@ -678,7 +861,7 @@ def run():
         return
 
     processed = 0
-    for article in candidates:
+    for idx_pos, article in enumerate(candidates):
         if article.get("is_healthline"):
             source_name = "Healthline Nutrition"
         elif article.get("is_wsj"):
@@ -693,30 +876,49 @@ def run():
             # 1. Rewrite with Gemini into 100% unique, plagiarism-free article
             print("[*] Synthesizing 100% original, copyright-free report with Google Gemini AI...")
             rewritten = rewrite_with_gemini(article)
-            print(f"[+] New Title: {rewritten.get('new_title')}")
+            new_title = rewritten.get("new_title")
+            print(f"[+] New Title: {new_title}")
             print(f"[+] Labels: {rewritten.get('labels')}")
 
             # 2. Publish to Blogger with high-resolution copyright-free featured image
             publish_to_blogger(
-                new_title=rewritten.get("new_title"),
+                new_title=new_title,
                 html_content=rewritten.get("html_content"),
                 labels=rewritten.get("labels", []),
                 source_url=article.get("link", ""),
                 image_prompt=rewritten.get("image_prompt", ""),
+                image_search_query=rewritten.get("image_search_query", ""),
                 is_healthline=article.get("is_healthline", False),
                 is_wsj=article.get("is_wsj", False),
                 is_jagranjosh=article.get("is_jagranjosh", False)
             )
 
-            # 3. Mark as posted
-            history.add(article["link"])
-            save_history(history)
-            processed += 1
+            # 3. Verify the post actually appeared live on Blogger before marking history
+            print("[*] Verifying post is live in Blogger feed...")
+            is_live, elapsed = verify_post_published(new_title)
+            if is_live:
+                print(f"[+] Verified live on Blogger ({elapsed:.0f}s): '{new_title}'")
+                history.add(article["link"])
+                save_history(history)
+                processed += 1
+            else:
+                print(
+                    f"[!] Warning: '{new_title}' was sent via SMTP but is not visible in the live "
+                    f"Blogger feed after {elapsed:.0f}s. Check Blogger Drafts or Gmail bounce notices. "
+                    f"Not adding to {HISTORY_FILE} so it can be retried."
+                )
+
+            # 4. Pace consecutive emails to avoid Blogger anti-spam/burst rate limiting
+            if idx_pos < len(candidates) - 1:
+                remaining_wait = max(0, int(SMTP_DELAY_SECONDS - elapsed))
+                if remaining_wait > 0:
+                    print(f"[*] Waiting {remaining_wait}s before next post to avoid Blogger rate limiting...")
+                    time.sleep(remaining_wait)
 
         except Exception as e:
             print(f"[!] Error processing article '{article['title']}': {e}")
 
-    print(f"\n[✓] Completed run. Successfully posted {processed} new article(s).")
+    print(f"\n[✓] Completed run. Verified and posted {processed} new article(s).")
 
 
 if __name__ == "__main__":
